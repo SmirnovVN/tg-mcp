@@ -1,6 +1,6 @@
 # tg-mcp
 
-`tg-mcp` is a local MCP server that lets Codex search Telegram chats. Discover sources with Telegram's native global search, then search individual chats by keyword and author or read a message's context and replies. Configure aliases for familiar chats in `config.toml`.
+`tg-mcp` is a local MCP server that lets Codex search Telegram chats by keyword and author, discover sources with Telegram's native global search, and read message context and replies. Configure aliases for familiar chats in `config.toml`.
 
 ## Installation
 
@@ -87,6 +87,8 @@ For diagnostics, start the server with `tg-mcp --diagnostics`. Each tool call ge
 All clients share four request slots for one Telegram session. When Telegram returns a flood wait, new calls to the affected method receive the remaining delay locally until the wait expires. Calls already in flight can still receive a flood wait of their own.
 
 ## Search
+
+Prefer targeted search when relevant chats are specified or already known. Use global search when sources are unknown, broader discovery is needed, or targeted results are insufficient, then refine searches and read context in useful sources. Respect explicit chat restrictions. Reuse aliases already available in the conversation; listing configured chats is optional when that information is already known.
 
 - `list_search_chats()` returns only the aliases under `[chats]`.
 - `search_messages_global(query, since?, until?, limit?, max_text_chars?, cursor?)` searches across the account's accessible chats without selecting sources first. See [Global search](#global-search).
