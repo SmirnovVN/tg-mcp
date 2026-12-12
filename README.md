@@ -1,6 +1,6 @@
 # tg-mcp
 
-`tg-mcp` is a local MCP server that lets Codex search Telegram chats. Configure the chat list in `config.toml`. The server searches by keyword and author through the Telegram API and returns the message text, date, author ID, and a link when available.
+`tg-mcp` is a local MCP server that lets Codex search Telegram chats. Discover sources with Telegram's native global search, then search individual chats by keyword and author or read a message's context and replies. Configure aliases for familiar chats in `config.toml`.
 
 ## Installation
 
@@ -37,17 +37,25 @@ tg-mcp-setup chats --toml
 
 The `chats` command caches chat IDs in the session. With `--toml`, it prints a ready-to-paste `[chats]` section, adds chat titles as comments, and preserves aliases already in your configuration. Keep the entries you want and replace the section in `config.toml`. To add chats to an existing list, paste their entries under the existing `[chats]` heading.
 
+Choose informative aliases that describe the source's main topics and, where useful, its region or author, such as `germany_study_work_visas` or `ai_tools_founder_notes`. Agents see aliases in tool results and use them to choose sources for focused searches. Use the channel's description and pinned introduction to identify its main focus, and keep the alias stable as individual post topics change.
+
 ```toml
 [chats]
 community = -1001234567890
 housing = -1009876543210
+materials = "@example"
+saved_messages = "me"
 ```
+
+Personal chats accept a positive numeric user ID or an exact `@username`. The value `"me"` selects Saved Messages for the signed-in account. Usernames are resolved to IDs once at server startup. Numeric IDs keep identifying the same user across username changes. Aliases are shortcuts, not an access boundary: global search and tools given a numeric chat ID can read chats outside this list, subject to Telegram permissions.
+
+To include personal chats and Saved Messages in the setup output, run `tg-mcp-setup chats --toml --include-private`. New personal chats are exported as numeric IDs, and Saved Messages uses `"me"`.
 
 `config.toml` and the `.session` file contain credentials. Git ignores both when you use the example filenames. The setup commands and the MCP server share the same Telegram session and lock it while in use. If the session is busy, stop the process using it and retry.
 
 ## Run the server and connect Codex
 
-One `tg-mcp` process holds the Telegram session and serves requests from multiple Codex chats concurrently over Streamable HTTP. All clients share the same list of allowed Telegram chats.
+One `tg-mcp` process holds the Telegram session and serves requests from multiple Codex chats concurrently over Streamable HTTP. All clients use the same Telegram account and configured aliases.
 
 1. Add an `[http]` section to the project's `config.toml`. Generate a `token` with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
 
@@ -81,9 +89,12 @@ All clients share four request slots for one Telegram session. When Telegram ret
 ## Search
 
 - `list_search_chats()` returns only the aliases under `[chats]`.
+- `search_messages_global(query, since?, until?, limit?, max_text_chars?, cursor?)` searches across the account's accessible chats without selecting sources first. See [Global search](#global-search).
 - `search_messages(chat, query?, author?, since?, until?, limit?, offset_id?)` searches one chat. Provide `query`, `author`, or both. The `author` filter accepts a numeric Telegram user ID or an exact `@username`. The `since` bound is inclusive and `until` is exclusive. Use timestamps with time zones. Page sizes range from 1 to 50.
-- `get_message_context(chat, message_id, before=5, after=5)` returns the message, nearby messages, and the same-chat message it replied to, even if that message lies outside the window. Take the chat alias and ID from the search result. You can request between 0 and 20 history entries on either side. Service messages and unavailable entries may shorten the result. In forums, the window follows the entire chat's timeline.
+- `get_message_context(chat, message_id, before=5, after=5)` returns the message, nearby messages, and the same-chat message it replied to, even if that message lies outside the window. Take the chat reference and message ID from the search result. You can request between 0 and 20 history entries on either side. Service messages and unavailable entries may shorten the result. In forums, the window follows the entire chat's timeline.
 - To fetch the next page from `search_messages`, pass `next_offset_id` as `offset_id` and keep the other filters fixed. Continue until `next_offset_id` is `null`, even if an intermediate page is empty.
+
+For `chat`, pass a configured alias or a numeric Telegram chat ID as a JSON integer or canonical numeric string. The same references work in the `chats` list of `search_messages_multi`. Per-chat results use the configured alias when available; otherwise their `chat` field is a JSON integer ID. You can pass that `chat` value directly to the next tool. Configured aliases take precedence over numeric-string IDs; integer IDs always select the corresponding Telegram chat.
 
 Example prompts for Codex
 
@@ -93,9 +104,44 @@ Example prompts for Codex
 
 For searches over longer periods, use the numeric `sender_id` from your results. It stays the same when a user changes their `@username`. Telethon can usually resolve a numeric ID only if the session has already encountered that user. If the ID is unavailable, try their current `@username`. Searches cover the history your session can access in the selected chats. [How Telethon resolves IDs](https://docs.telethon.dev/en/stable/concepts/entities.html#entities-vs-input-entities)
 
+### Global search
+
+`search_messages_global` calls [`messages.searchGlobal`](https://core.telegram.org/method/messages.searchGlobal) with one nonblank query of up to 512 characters. It searches beyond configured aliases, using Telegram's account-wide search. This is separate from the public-channel post search API, `channels.searchPosts`.
+
+Start with a small page to discover relevant sources. The default `limit` is 20, with a maximum of 50. Text and captions are capped at 400 characters per hit by default. Set `max_text_chars` between 0 and 4096; `0` keeps metadata only. Shortened hits have `content_truncated: true`.
+
+For example, call `search_messages_global` with:
+
+```json
+{
+  "query": "UGC",
+  "since": "2026-09-12T00:00:00+03:00",
+  "until": "2026-12-12T00:00:00+03:00",
+  "limit": 10
+}
+```
+
+Each hit includes `chat_id`, `chat_alias`, `chat_title` and `chat_username`, plus its message ID, date, sender ID, text or media caption, message type and available link. The server matches configured aliases by Telegram ID. For an unconfigured source, `chat_alias` is `null`; you can open it without adding it to the configuration.
+
+To inspect a hit, call `get_message_story` with `chat` set to its `chat_alias` when present, or its numeric `chat_id`, and copy its `message_id`. For example, using placeholder IDs:
+
+```json
+{
+  "chat": -1001234567890,
+  "message_id": 12345,
+  "replies_limit": 5
+}
+```
+
+Telegram entities returned by global search are cached in the session for these follow-up reads. Telegram may still deny access to a source or its history.
+
+The first request fixes the upper date bound, defaulting to the start of the search. `since` is inclusive and `until` exclusive; both require a time zone. Continue by passing only `{"cursor":"<next_cursor>"}` to `search_messages_global`, including after a short or empty page. Cursors are replayable for up to 30 minutes, subject to cache eviction and server restarts. On a temporary failure, wait `retry_after_seconds` when supplied and pass `retry_cursor` as `cursor` to the same tool. Failed pages do not advance the continuation.
+
+`inexact: true` means Telegram marked a result set as potentially inexact. Global search is not an exhaustive scan of every chat or all public Telegram channels. Report the query, dates and any unfinished continuation or errors when assessing coverage.
+
 ### Search multiple chats and phrases
 
-`search_messages_multi` searches for any of the supplied phrases and returns unique messages, newest first. The limit applies to the whole page. You can specify up to eight chats, up to eight phrases, and up to 32 chat–phrase pairs. Get aliases from `list_search_chats`. The first call fixes the upper date bound.
+`search_messages_multi` searches for any of the supplied phrases and returns unique messages, newest first. The limit applies to the whole page. You can specify up to eight chats, up to eight phrases, and up to 32 chat–phrase pairs. Use aliases from `list_search_chats` or numeric chat IDs from global search. The first call fixes the upper date bound.
 
 The page limit for search, direct replies and follow-up search is 1–50. The default is 20.
 
@@ -139,7 +185,7 @@ outstanding = failed - recovered
 
 ### Message story
 
-`get_message_story` returns the original message, the message it replied to when available, and its direct `replies` in the configured chat. The optional `follow_up` searches in the same chat for later messages by the same author that match the supplied phrases. Those matches may refer to a different application.
+`get_message_story` returns the original message, the message it replied to when available, and its direct `replies` in the selected chat. The optional `follow_up` searches in the same chat for later messages by the same author that match the supplied phrases. Those matches may refer to a different application.
 
 The following example opens result 12345 and looks for follow-up messages.
 
@@ -163,9 +209,11 @@ Save the original message, the parent message, and the `follow_up` results from 
 
 `replies.scan_mode` identifies a reply-thread lookup (`reply_thread`) or a scan of local chat history (`chat_history`). `rows_scanned` counts row inspections along this cursor chain, including pages that found no direct replies. `stop_reason` explains why a page ended, for example `batch_budget`, `time_budget`, `limit`, or `rate_limited`. `resume_before_id` is the exclusive position for the next scan when one has been established. Telegram does not supply a reliable count of the remaining inspections. Use the opaque cursor to continue.
 
-For whole-call errors, `search_messages_multi` and `get_message_story` return MCP `isError` with `code`, `message`, `retry_after_seconds` and `retry_cursor` in the structured result and in the JSON text fallback. A temporary failure reading the original message includes a cursor for the original request and its filters. Pass it back as `cursor` after the delay. For errors within a successful page, read the same error details from a search entry in `errors`, from `parent_error`, or from `replies.issue`. The reply cursor stays under `replies`.
+For whole-call errors, `search_messages_global`, `search_messages_multi` and `get_message_story` return MCP `isError` with `code`, `message`, `retry_after_seconds` and `retry_cursor` in the structured result and in the JSON text fallback. A temporary failure in global search or reading the original message includes a cursor for the original request and its filters. Pass it back as `cursor` after the delay. For errors within a successful page, read the same error details from a search entry in `errors`, from `parent_error`, or from `replies.issue`. The reply cursor stays under `replies`.
 
 **Coverage.** Results depend on Telegram search and the history the current session can access. Edits and deletions between pages can change the results. Telegram enforces its own access controls when opening message links. The match source may be unknown for messages without visible text.
+
+Personal chats and Saved Messages support keyword and author searches, context, direct replies, and follow-up searches through the same tools. Their `url` field is `null`. Searches use message text and media captions available through Telegram.
 
 ## Tests
 
@@ -176,7 +224,7 @@ python -m pip install -e .
 python -m unittest discover -s tests -v
 ```
 
-The tests use mocked Telegram responses. They cover the chat allowlist, compatibility with the original tools, pagination, retries, replies, and media without text.
+The tests use mocked Telegram responses. They cover native global search, alias matching and numeric chat references, compatibility with the original tools, pagination, retries, replies, and media without text.
 
 ## License
 

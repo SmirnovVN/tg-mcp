@@ -58,7 +58,7 @@ class StoryFollowUp:
 
 @dataclass(frozen=True)
 class StoryResult:
-    chat: str
+    chat: str | int
     message: RichMessage
     replied_to: RichMessage | None
     parent_status: str
@@ -70,7 +70,7 @@ class StoryResult:
 
 @dataclass(frozen=True)
 class _StoryPage:
-    chat: str
+    chat: str | int
     chat_id: int
     anchor: StoryAnchor
     replies_limit: int
@@ -105,7 +105,7 @@ class ResearchStory:
 
     async def get_story(
         self,
-        chat: str,
+        chat: str | int,
         chat_id: int,
         message_id: int,
         *,

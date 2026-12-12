@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tg-mcp"
 version = "0.1.0"
-description = "Local MCP search for an explicit list of Telegram chats."
+description = "Local MCP server for Telegram global search and message research."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

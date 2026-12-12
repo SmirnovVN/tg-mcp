@@ -13,7 +13,7 @@ from tg_mcp.server import _serve, create_server, main
 from tg_mcp.telegram_search import (
     MessageContext, SearchHit, SearchPage, TelegramSearch,
 )
-from tg_mcp.telegram_session import _hold_session_lock
+from tg_mcp.telegram_session import _hold_session_lock, resolve_chats
 
 
 class ConfigTests(TestCase):
@@ -62,13 +62,13 @@ class ConfigTests(TestCase):
                     client.connect.assert_awaited_once()
                     client.disconnect.assert_awaited_once()
 
-    def test_only_configured_groups_with_local_session(self) -> None:
+    def test_chat_configuration_requires_local_session_and_valid_references(self) -> None:
         project = Path(__file__).resolve().parents[1]
         with TemporaryDirectory(dir=project) as directory:
             config = Path(directory) / "config.toml"
             for session, chats in (
                 ("telegram.session", ""),
-                ("telegram.session", "community = 1234"),
+                ("telegram.session", "community = 0"),
                 ("../other.session", "community = -1234"),
             ):
                 with self.subTest(session=session, chats=chats):
@@ -80,7 +80,6 @@ class ConfigTests(TestCase):
                     )
                     with self.assertRaises(ConfigurationError):
                         load_settings(config)
-
 
 class ServerTests(IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -103,7 +102,7 @@ class ServerTests(IsolatedAsyncioTestCase):
                 {tool.name for tool in (await client.list_tools()).tools},
                 {
                     "list_search_chats", "search_messages", "get_message_context",
-                    "search_messages_multi", "get_message_story",
+                    "search_messages_multi", "get_message_story", "search_messages_global",
                 },
             )
             aliases = await client.call_tool("list_search_chats", {})
@@ -133,6 +132,21 @@ class ServerTests(IsolatedAsyncioTestCase):
         client.disconnect.assert_awaited_once()
         with _hold_session_lock(self.settings.session_path):
             pass
+
+    async def test_resolve_configured_private_chats_and_saved_messages(self) -> None:
+        client = AsyncMock()
+        client.get_me.return_value = types.User(id=123)
+        client.get_entity.return_value = types.User(id=456)
+        resolved = await resolve_chats(client, {"community": -1234, "materials": "@example", "saved": "me"})
+        self.assertEqual(resolved, {"community": -1234, "materials": 456, "saved": 123})
+        client.get_entity.assert_awaited_once_with("@example")
+        for configured in ({"a": "me", "b": 123}, {"a": "@example", "b": 456}):
+            with self.subTest(configured=configured), self.assertRaises(ConfigurationError):
+                await resolve_chats(client, configured)
+        client.get_entity.return_value = types.Channel(id=456, title="channel", photo=types.ChatPhotoEmpty(),
+                                                      date=datetime(2026, 12, 1, tzinfo=UTC))
+        with self.assertRaises(ConfigurationError):
+            await resolve_chats(client, {"materials": "@example"})
 
     async def test_author_search_paginates_even_after_empty_page(self) -> None:
         date = datetime(2026, 3, 15, tzinfo=UTC)
@@ -167,7 +181,7 @@ class ServerTests(IsolatedAsyncioTestCase):
     async def test_rejects_unknown_chat_and_unconstrained_search(self) -> None:
         async with Client(self.server, read_timeout_seconds=5) as client:
             for request in (
-                {"chat": "-1001234567890", "query": "€500 deposit"},
+                {"chat": "-0", "query": "€500 deposit"},
                 {"chat": "community", "query": " "},
                 {"chat": "community", "author": "display name"},
                 {"chat": "community", "author": 12345, "limit": 51},

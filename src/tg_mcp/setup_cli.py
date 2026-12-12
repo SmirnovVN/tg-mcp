@@ -6,10 +6,10 @@ import sys
 from getpass import getpass
 from pathlib import Path
 
-from telethon import TelegramClient, errors
+from telethon import TelegramClient, errors, types
 
-from .config import DEFAULT_CONFIG, ConfigurationError, TelegramSettings, load_setup_settings
-from .telegram_session import open_session
+from .config import ChatReference, DEFAULT_CONFIG, ConfigurationError, TelegramSettings, load_setup_settings
+from .telegram_session import open_session, resolve_chats
 
 
 async def _login(client: TelegramClient) -> None:
@@ -30,31 +30,47 @@ async def _login(client: TelegramClient) -> None:
     print("Telegram session saved.")
 
 
-async def _list_chats(client: TelegramClient, configured_chats: dict[str, int] | None = None) -> None:
+async def _list_chats(
+    client: TelegramClient, configured_chats: dict[str, ChatReference] | None = None,
+    *, include_private: bool = False,
+) -> None:
     if not await client.is_user_authorized():
         raise ConfigurationError("Run tg-mcp-setup login first.")
-    dialogs = (
-        dialog async for dialog in client.iter_dialogs()
-        if dialog.id < 0 and (dialog.is_group or dialog.is_channel)
-    )
+    remaining = {
+        dialog.id: (dialog.name, getattr(dialog.entity, "username", None))
+        async for dialog in client.iter_dialogs()
+        if (dialog.id < 0 and (dialog.is_group or dialog.is_channel))
+        or (include_private and dialog.id > 0)
+    }
+    self_id = None
+    if include_private:
+        own_peer = await client.get_me(input_peer=True)
+        if not isinstance(own_peer, types.InputPeerUser):
+            raise ConfigurationError("Cannot identify the current Telegram account.")
+        self_id = own_peer.user_id
+        remaining[self_id] = ("Saved Messages", None)
     if configured_chats is None:
         print("Chat ID\tTitle")
-        async for dialog in dialogs:
-            print(f"{dialog.id}\t{dialog.name!r}")
+        for chat_id, (title, _) in remaining.items():
+            reference = "me" if chat_id == self_id else chat_id
+            print(f"{reference}\t{title!r}")
         return
 
-    remaining = {dialog.id: dialog async for dialog in dialogs}
+    resolved = await resolve_chats(client, configured_chats)
     lines = ["[chats]"]
     used_aliases = set(configured_chats)
-    for alias, chat_id in configured_chats.items():
-        dialog = remaining.pop(chat_id, None)
-        comment = f"  # {dialog.name!r}" if dialog is not None else ""
-        lines.append(f"{alias} = {chat_id}{comment}")
+    for alias, reference in configured_chats.items():
+        dialog = remaining.pop(resolved[alias], None)
+        comment = f"  # {dialog[0]!r}" if dialog is not None else ""
+        value = repr(reference) if isinstance(reference, str) else str(reference)
+        lines.append(f"{alias} = {value}{comment}")
 
-    for chat_id, dialog in remaining.items():
-        username = getattr(dialog.entity, "username", None)
-        base = f"chat_{-chat_id}"
-        if username and re.fullmatch(r"[A-Za-z0-9_]{1,32}", username):
+    for chat_id, (title, username) in remaining.items():
+        base = f"chat_{-chat_id}" if chat_id < 0 else f"user_{chat_id}"
+        value = str(chat_id)
+        if chat_id == self_id:
+            base, value = "saved_messages", "'me'"
+        elif username and re.fullmatch(r"[A-Za-z0-9_]{1,32}", username):
             base = username.lower()
         alias = base
         suffix = 2
@@ -62,18 +78,19 @@ async def _list_chats(client: TelegramClient, configured_chats: dict[str, int] |
             alias = f"{base}_{suffix}"
             suffix += 1
         used_aliases.add(alias)
-        lines.append(f"{alias} = {chat_id}  # {dialog.name!r}")
+        lines.append(f"{alias} = {value}  # {title!r}")
     print("\n".join(lines))
 
 
 async def _run(
-    settings: TelegramSettings, command: str, configured_chats: dict[str, int] | None = None,
+    settings: TelegramSettings, command: str, configured_chats: dict[str, ChatReference] | None = None,
+    *, include_private: bool = False,
 ) -> None:
     async with open_session(settings, create=command == "login") as client:
         if command == "login":
             await _login(client)
         else:
-            await _list_chats(client, configured_chats)
+            await _list_chats(client, configured_chats, include_private=include_private)
 
 
 def main() -> None:
@@ -83,13 +100,14 @@ def main() -> None:
         help="Path to the local TOML configuration (default: %(default)s in the working directory).",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("login", help="Authorize the session interactively.").set_defaults(toml=False)
+    commands.add_parser("login", help="Authorize the session interactively.").set_defaults(toml=False, include_private=False)
     chats = commands.add_parser("chats", help="List your groups and channels in this terminal.")
     chats.add_argument("--toml", action="store_true", help="Print a [chats] section ready to paste into the config.")
+    chats.add_argument("--include-private", action="store_true", help="Include personal chats and Saved Messages.")
     args = parser.parse_args()
     try:
         settings, configured_chats = load_setup_settings(args.config, include_chats=args.toml)
-        asyncio.run(_run(settings, args.command, configured_chats))
+        asyncio.run(_run(settings, args.command, configured_chats, include_private=args.include_private))
     except ConfigurationError as exc:
         parser.exit(1, f"tg-mcp-setup: {exc}\n")
     except errors.FloodWaitError as exc:

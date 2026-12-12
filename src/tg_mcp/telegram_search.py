@@ -1,13 +1,13 @@
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from math import ceil
 
 from telethon import TelegramClient, errors, functions, types, utils
 
-ChatPeer = types.InputPeerChat | types.InputPeerChannel
+ChatPeer = types.InputPeerChat | types.InputPeerChannel | types.InputPeerUser
 
 
 class TelegramSearchError(RuntimeError):
@@ -68,6 +68,27 @@ class RichSearchPage:
 
 
 @dataclass(frozen=True)
+class GlobalSearchOffset:
+    rate: int
+    peer: ChatPeer
+    message_id: int
+
+
+@dataclass(frozen=True)
+class GlobalSearchHit(RichMessage):
+    chat_id: int
+    chat_title: str | None
+    chat_username: str | None
+
+
+@dataclass(frozen=True)
+class GlobalSearchPage:
+    hits: list[GlobalSearchHit]
+    next_offset: GlobalSearchOffset | None
+    inexact: bool = False
+
+
+@dataclass(frozen=True)
 class StoryAnchor:
     message: RichMessage
     replied_to: RichMessage | None
@@ -89,34 +110,32 @@ class ReplyPage:
 class TelegramSearch:
     def __init__(self, client: TelegramClient) -> None:
         self._client = client
+        self._self_id: int | None = None
 
     @asynccontextmanager
     async def _open_chat(self, chat_id: int) -> AsyncIterator[ChatPeer]:
-        try:
+        async with _telegram_errors():
             try:
-                peer = await self._client.get_input_entity(chat_id)
+                reference = types.PeerUser(chat_id) if chat_id > 0 else chat_id
+                peer = await self._client.get_input_entity(reference)
             except ValueError:
                 raise TelegramSearchError(
-                    "Chat is unavailable. Run tg-mcp-setup chats to refresh its ID.",
+                    "Chat is unavailable. Search again to refresh its access data, or run tg-mcp-setup chats.",
                     code="chat_unavailable",
                 ) from None
-            if not isinstance(peer, (types.InputPeerChat, types.InputPeerChannel)) or utils.get_peer_id(peer) != chat_id:
-                raise TelegramSearchError("The configured ID must resolve to the intended group or channel.")
+            if isinstance(peer, types.InputPeerSelf):
+                peer = await self._client.get_me(input_peer=True)
+                if isinstance(peer, types.InputPeerUser):
+                    self._self_id = peer.user_id
+            if not isinstance(peer, (types.InputPeerChat, types.InputPeerChannel, types.InputPeerUser)) or utils.get_peer_id(peer) != chat_id:
+                raise TelegramSearchError("The ID must resolve to the intended chat.", code="chat_unavailable")
+            if isinstance(peer, types.InputPeerUser) and self._self_id is None:
+                own_peer = await self._client.get_me(input_peer=True)
+                if not isinstance(own_peer, types.InputPeerUser):
+                    raise TelegramSearchError("Cannot identify the signed-in Telegram user.")
+                self._self_id = own_peer.user_id
 
             yield peer
-        except errors.FloodWaitError as exc:
-            raise TelegramSearchError(
-                f"Telegram asks you to wait {exc.seconds} seconds before retrying.",
-                code="rate_limited", retry_after_seconds=exc.seconds,
-            ) from None
-        except (errors.ChannelPrivateError, errors.ChannelInvalidError, errors.ChatIdInvalidError):
-            raise TelegramSearchError(
-                "The configured chat is unavailable to this session.", code="chat_unavailable",
-            ) from None
-        except TimeoutError:
-            raise
-        except (errors.RPCError, OSError, ValueError, sqlite3.Error):
-            raise TelegramSearchError("Telegram request failed. Check chat access and the connection.") from None
 
     async def search(
         self,
@@ -131,7 +150,7 @@ class TelegramSearch:
     ) -> SearchPage:
         async with self._open_chat(chat_id) as peer:
             sender = await _resolve_author(self._client, author)
-            return await _search_pages(self._client, peer, query, sender, since, until, limit, offset_id)
+            return await _search_pages(self._client, peer, query, sender, since, until, limit, offset_id, self._self_id)
 
     async def search_rich(
         self,
@@ -149,9 +168,112 @@ class TelegramSearch:
             sender = await _resolve_author(self._client, author)
             rows, next_offset = await _search_rows(
                 self._client, peer, query, sender, since, until, limit, offset_id, after_message_id,
-                max_batches=1,
+                max_batches=1, self_id=self._self_id,
             )
-            return RichSearchPage([_rich_message(row, peer) for row in rows], next_offset)
+            return RichSearchPage([_rich_message(row, peer, self._self_id) for row in rows], next_offset)
+
+    async def search_global(
+        self,
+        *,
+        query: str,
+        since: datetime | None,
+        until: datetime,
+        limit: int,
+        offset: GlobalSearchOffset | None = None,
+    ) -> GlobalSearchPage:
+        """Fetch one native global page; offsets belong to Telegram's raw result order."""
+        upper = ceil(until.timestamp())
+        if upper <= 0:
+            return GlobalSearchPage([], None)
+        lower = max(ceil(since.timestamp()) - 1, 0) if since is not None else 0
+        async with _telegram_errors():
+            result = await self._client(functions.messages.SearchGlobalRequest(
+                q=query, filter=types.InputMessagesFilterEmpty(),
+                min_date=lower or None, max_date=upper if upper < 2**31 else None,
+                offset_rate=offset.rate if offset is not None else 0,
+                offset_peer=offset.peer if offset is not None else types.InputPeerEmpty(),
+                offset_id=offset.message_id if offset is not None else 0, limit=limit,
+            ))
+            # Telethon saves full entities/access hashes from RPC results in its session.
+            # Minimal entities are deliberately excluded by its session cache.
+            entities = {
+                utils.get_peer_id(entity): entity
+                for entity in (*result.chats, *result.users)
+            }
+            for user in result.users:
+                if isinstance(user, types.User) and user.is_self:
+                    self._self_id = user.id
+            rows = result.messages
+            if self._self_id is None and any(
+                isinstance(row, types.Message) and isinstance(row.peer_id, types.PeerUser)
+                and row.from_id is None and row.out for row in rows
+            ):
+                own_peer = await self._client.get_me(input_peer=True)
+                if not isinstance(own_peer, types.InputPeerUser):
+                    raise TelegramSearchError("Cannot identify the signed-in Telegram user.")
+                self._self_id = own_peer.user_id
+
+            hits: list[GlobalSearchHit] = []
+            seen: set[tuple[int, int]] = set()
+            boundary = (utils.get_peer_id(offset.peer), offset.message_id) if offset is not None else None
+            for row in rows:
+                if not isinstance(row, types.Message) or row.id <= 0 or row.peer_id is None:
+                    continue
+                chat_id = utils.get_peer_id(row.peer_id)
+                key = (chat_id, row.id)
+                if key == boundary or key in seen:
+                    continue
+                seen.add(key)
+                if (since is not None and row.date < since) or row.date >= until:
+                    continue
+                entity = entities.get(chat_id)
+                # Rendering only needs a peer's type and ID, never its access hash.
+                peer = _display_peer(row.peer_id)
+                hits.append(GlobalSearchHit(
+                    **asdict(_rich_message(row, peer, self._self_id)), chat_id=chat_id,
+                    chat_title=utils.get_display_name(entity) or None if entity is not None else None,
+                    chat_username=getattr(entity, "username", None),
+                ))
+
+            inexact = bool(getattr(result, "inexact", False))
+            if not rows or isinstance(result, types.messages.Messages):
+                return GlobalSearchPage(hits, None, inexact)
+            last = rows[-1]
+            if last.id <= 0 or getattr(last, "peer_id", None) is None:
+                raise TelegramSearchError(
+                    "Telegram returned a global-search page without a usable cursor.", code="stalled_offset",
+                )
+            last_id = utils.get_peer_id(last.peer_id)
+            try:
+                peer = utils.get_input_peer(entities.get(last_id), allow_self=False)
+            except TypeError:
+                try:
+                    peer = await self._client.get_input_entity(last.peer_id)
+                except (TypeError, ValueError):
+                    raise TelegramSearchError(
+                        "Telegram did not provide access to the chat needed for the next search page.",
+                        code="chat_unavailable",
+                    ) from None
+            if isinstance(peer, types.InputPeerSelf):
+                peer = await self._client.get_me(input_peer=True)
+            if not isinstance(peer, (types.InputPeerChat, types.InputPeerChannel, types.InputPeerUser)) or (
+                utils.get_peer_id(peer) != last_id
+            ):
+                raise TelegramSearchError("Telegram returned an unavailable search cursor chat.", code="chat_unavailable")
+            rate = getattr(result, "next_rate", None)
+            if rate is None:
+                date = getattr(last, "date", None)
+                if date is None:
+                    raise TelegramSearchError(
+                        "Telegram returned a global-search cursor without a date or rate.", code="stalled_offset",
+                    )
+                rate = int(date.timestamp())
+            next_offset = GlobalSearchOffset(rate, peer, last.id)
+            if offset is not None and (rate, last_id, last.id) == (
+                offset.rate, utils.get_peer_id(offset.peer), offset.message_id,
+            ):
+                raise TelegramSearchError("Telegram global search stopped advancing.", code="stalled_offset")
+            return GlobalSearchPage(hits, next_offset, inexact)
 
     async def get_search_start(self, chat_id: int, until: datetime) -> int | None:
         """Return an exclusive offset, zero for the full chat, or None for an empty range."""
@@ -163,7 +285,7 @@ class TelegramSearch:
             message = await _get_exact_message(self._client, peer, message_id)
             if message is None:
                 raise TelegramSearchError(
-                    "The message is unavailable in the configured chat.", code="message_unavailable",
+                    "The message is unavailable in the selected chat.", code="message_unavailable",
                 )
             parent_message_id = None
             status = "none"
@@ -175,18 +297,18 @@ class TelegramSearch:
                     parent_message_id = reply.reply_to_msg_id
                     status = "pending"
             return StoryAnchor(
-                message=_rich_message(message, peer),
+                message=_rich_message(message, peer, self._self_id),
                 replied_to=None,
                 parent_status=status,
-                is_user_author=isinstance(message.from_id, types.PeerUser),
-                use_history=bool(message.post) or isinstance(peer, types.InputPeerChat),
+                is_user_author=isinstance(peer, types.InputPeerUser) or isinstance(message.from_id, types.PeerUser),
+                use_history=bool(message.post) or not isinstance(peer, types.InputPeerChannel),
                 parent_message_id=parent_message_id,
             )
 
     async def get_story_parent(self, chat_id: int, message_id: int) -> RichMessage | None:
         async with self._open_chat(chat_id) as peer:
             parent = await _get_exact_message(self._client, peer, message_id)
-            return _rich_message(parent, peer) if parent is not None else None
+            return _rich_message(parent, peer, self._self_id) if parent is not None else None
 
     async def get_story_replies(
         self, chat_id: int, message_id: int, *, limit: int,
@@ -194,7 +316,7 @@ class TelegramSearch:
     ) -> ReplyPage:
         async with self._open_chat(chat_id) as peer:
             return await _reply_page(
-                self._client, peer, message_id, limit, offset_id, use_history,
+                self._client, peer, message_id, limit, offset_id, use_history, self._self_id,
             )
 
     async def get_context(self, chat_id: int, message_id: int, *, before: int, after: int) -> MessageContext:
@@ -210,7 +332,7 @@ class TelegramSearch:
             }
             anchor = messages.get(message_id)
             if anchor is None:
-                raise TelegramSearchError("The message is unavailable in the configured chat.")
+                raise TelegramSearchError("The message is unavailable in the selected chat.")
 
             parent = None
             reply = anchor.reply_to
@@ -225,11 +347,39 @@ class TelegramSearch:
             older = sorted(mid for mid in messages if mid < message_id)
             newer = sorted(mid for mid in messages if mid > message_id)
             return MessageContext(
-                message=_message_hit(anchor, peer),
-                before=[_message_hit(messages[mid], peer) for mid in older[-before:]] if before else [],
-                after=[_message_hit(messages[mid], peer) for mid in newer[:after]],
-                replied_to=_message_hit(parent, peer) if parent is not None else None,
+                message=_message_hit(anchor, peer, self._self_id),
+                before=[_message_hit(messages[mid], peer, self._self_id) for mid in older[-before:]] if before else [],
+                after=[_message_hit(messages[mid], peer, self._self_id) for mid in newer[:after]],
+                replied_to=_message_hit(parent, peer, self._self_id) if parent is not None else None,
             )
+
+
+@asynccontextmanager
+async def _telegram_errors() -> AsyncIterator[None]:
+    try:
+        yield
+    except errors.FloodWaitError as exc:
+        raise TelegramSearchError(
+            f"Telegram asks you to wait {exc.seconds} seconds before retrying.",
+            code="rate_limited", retry_after_seconds=exc.seconds,
+        ) from None
+    except (errors.ChannelPrivateError, errors.ChannelInvalidError, errors.ChatIdInvalidError):
+        raise TelegramSearchError("The chat is unavailable to this session.", code="chat_unavailable") from None
+    except TimeoutError:
+        raise
+    except (errors.RPCError, OSError, ValueError, sqlite3.Error):
+        raise TelegramSearchError("Telegram request failed. Check chat access and the connection.") from None
+
+
+def _display_peer(peer: types.TypePeer) -> ChatPeer:
+    """A peer for rendering only; zero hashes must never be used for Telegram requests."""
+    if isinstance(peer, types.PeerChannel):
+        return types.InputPeerChannel(peer.channel_id, 0)
+    if isinstance(peer, types.PeerChat):
+        return types.InputPeerChat(peer.chat_id)
+    if isinstance(peer, types.PeerUser):
+        return types.InputPeerUser(peer.user_id, 0)
+    raise TelegramSearchError("Telegram returned an unsupported message peer.")
 
 
 async def _get_history(
@@ -248,8 +398,16 @@ async def _get_history(
     return result.messages
 
 
-def _message_hit(message: types.Message, peer: ChatPeer) -> SearchHit:
-    sender_id = utils.get_peer_id(message.from_id) if message.from_id is not None else None
+def _sender_id(message: types.Message, peer: ChatPeer, self_id: int | None) -> int | None:
+    if message.from_id is not None:
+        return utils.get_peer_id(message.from_id)
+    if isinstance(peer, types.InputPeerUser):
+        return self_id if message.out else peer.user_id
+    return None
+
+
+def _message_hit(message: types.Message, peer: ChatPeer, self_id: int | None = None) -> SearchHit:
+    sender_id = _sender_id(message, peer, self_id)
     url = f"https://t.me/c/{peer.channel_id}/{message.id}" if isinstance(peer, types.InputPeerChannel) else None
     return SearchHit(message.id, message.date, sender_id, message.message or "", url)
 
@@ -289,11 +447,12 @@ async def _search_pages(
     until: datetime | None,
     limit: int,
     offset_id: int | None,
+    self_id: int | None = None,
 ) -> SearchPage:
     rows, next_offset = await _search_rows(
-        client, peer, query, sender, since, until, limit, offset_id or None,
+        client, peer, query, sender, since, until, limit, offset_id or None, self_id=self_id,
     )
-    return SearchPage([_message_hit(row, peer) for row in rows], next_offset)
+    return SearchPage([_message_hit(row, peer, self_id) for row in rows], next_offset)
 
 
 async def _search_start(
@@ -324,6 +483,7 @@ async def _search_rows(
     after_message_id: int | None = None,
     *,
     max_batches: int = 4,
+    self_id: int | None = None,
 ) -> tuple[list[types.Message], int | None]:
     offset = await _search_start(client, peer, until) if offset_id is None else offset_id
     if offset is None:
@@ -352,7 +512,7 @@ async def _search_rows(
                 return hits, None
             if not isinstance(row, types.Message) or (until is not None and row.date >= until):
                 continue
-            sender_id = utils.get_peer_id(row.from_id) if row.from_id is not None else None
+            sender_id = _sender_id(row, peer, self_id)
             if sender is not None and sender_id != sender.user_id:
                 continue
             # IDs advance across batches, but Telegram can repeat an ID within one batch.
@@ -368,14 +528,14 @@ async def _search_rows(
     return hits, offset
 
 
-def _rich_message(message: types.Message, peer: ChatPeer) -> RichMessage:
+def _rich_message(message: types.Message, peer: ChatPeer, self_id: int | None = None) -> RichMessage:
     kind = _message_type(message)
     body = message.message if message.message and message.message.strip() else None
     has_caption = kind not in ("text", "link_preview")
     return RichMessage(
         message_id=message.id,
         date=message.date,
-        sender_id=utils.get_peer_id(message.from_id) if message.from_id is not None else None,
+        sender_id=_sender_id(message, peer, self_id),
         text=body if not has_caption else None,
         caption=body if has_caption else None,
         message_type=kind,
@@ -441,8 +601,9 @@ async def _get_exact_message(
 async def _reply_page(
     client: TelegramClient, peer: ChatPeer, message_id: int, limit: int,
     offset_id: int | None, use_history: bool,
+    self_id: int | None = None,
 ) -> ReplyPage:
-    history = use_history or isinstance(peer, types.InputPeerChat)
+    history = use_history or not isinstance(peer, types.InputPeerChannel)
     offset = offset_id or 0
     chat_id = utils.get_peer_id(peer)
     if history:
@@ -494,5 +655,5 @@ async def _reply_page(
             continue
         if len(hits) == limit:
             return ReplyPage(hits, hits[-1].message_id, history, "more", inspected)
-        hits.append(_rich_message(row, peer))
+        hits.append(_rich_message(row, peer, self_id))
     return ReplyPage(hits, rows[-1].id, history, "more", len(rows))

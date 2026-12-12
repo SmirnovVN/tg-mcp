@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_CONFIG = Path("config.toml")
+ChatReference = int | str
 
 
 class ConfigurationError(ValueError):
@@ -25,7 +26,7 @@ class HttpSettings:
 
 @dataclass(frozen=True)
 class Settings(TelegramSettings):
-    chats: dict[str, int]
+    chats: dict[str, ChatReference]
     http: HttpSettings
 
 
@@ -66,7 +67,7 @@ def _load_config(path: Path) -> tuple[TelegramSettings, dict[str, object]]:
 
 def load_setup_settings(
     path: Path, *, include_chats: bool = False,
-) -> tuple[TelegramSettings, dict[str, int] | None]:
+) -> tuple[TelegramSettings, dict[str, ChatReference] | None]:
     settings, data = _load_config(path)
     chats = _load_chats(data.get("chats", {})) if include_chats else None
     return settings, chats
@@ -81,18 +82,23 @@ def load_settings(path: Path) -> Settings:
     return Settings(settings.api_id, settings.api_hash, settings.session_path, chats, http)
 
 
-def _load_chats(chats: object) -> dict[str, int]:
+def _load_chats(chats: object) -> dict[str, ChatReference]:
     if not isinstance(chats, dict):
-        raise ConfigurationError("Use [chats] to configure allowed chats.")
+        raise ConfigurationError("Use [chats] to configure chat aliases.")
     used_ids = set()
     for alias, chat_id in chats.items():
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", alias):
             raise ConfigurationError("Use 1–64 ASCII letters, digits, underscores or hyphens for chat aliases.")
-        if type(chat_id) is not int or not -(2**63) < chat_id < 0:
-            raise ConfigurationError("Each configured chat must have a negative Telegram group or channel ID.")
-        if chat_id in used_ids:
+        numeric = type(chat_id) is int and -(2**63) < chat_id < 2**63 and chat_id != 0
+        named = isinstance(chat_id, str) and (
+            chat_id == "me" or re.fullmatch(r"@[A-Za-z0-9_]{1,32}", chat_id)
+        )
+        if not numeric and not named:
+            raise ConfigurationError("Use a nonzero Telegram chat ID, a user @username, or 'me' for Saved Messages.")
+        key = chat_id.casefold() if isinstance(chat_id, str) else chat_id
+        if key in used_ids:
             raise ConfigurationError("Configure each Telegram chat ID only once.")
-        used_ids.add(chat_id)
+        used_ids.add(key)
     return chats
 
 

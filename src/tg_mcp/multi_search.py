@@ -21,7 +21,7 @@ class _PageBudgetReached(Exception):
 
 @dataclass(frozen=True)
 class MultiSearchHit(RichMessage):
-    chat: str
+    chat: str | int
     matched_queries: list[str]
     match_sources: dict[str, str]
     content_truncated: bool = False
@@ -29,7 +29,7 @@ class MultiSearchHit(RichMessage):
 
 @dataclass(frozen=True)
 class SearchIssue:
-    chat: str
+    chat: str | int
     query: str
     code: str
     message: str
@@ -60,7 +60,7 @@ class _Filters:
 
 @dataclass(frozen=True)
 class _Stream:
-    chat: str
+    chat: str | int
     chat_id: int
     query: str
     offset: int | None = None
@@ -83,7 +83,7 @@ def _match_source(hit: RichMessage, query: str) -> str:
 
 
 def _make_hit(
-    message: RichMessage, chat: str, matches: dict[str, str], max_text_chars: int | None,
+    message: RichMessage, chat: str | int, matches: dict[str, str], max_text_chars: int | None,
 ) -> MultiSearchHit:
     payload = asdict(message)
     truncated = False
@@ -106,7 +106,7 @@ class MultiSearch:
 
     async def search(
         self,
-        chats: dict[str, int],
+        chats: dict[str | int, int],
         queries: tuple[str, ...],
         since: datetime | None,
         until: datetime,
@@ -238,7 +238,7 @@ class MultiSearch:
                 continue
 
             # Every active stream now has a head. Collect its query before advancing it.
-            winner = max(active.values(), key=lambda stream: (stream.hits[0].date, stream.chat, stream.hits[0].message_id))
+            winner = max(active.values(), key=lambda stream: (stream.hits[0].date, str(stream.chat), stream.hits[0].message_id))
             message = winner.hits[0]
             matches: dict[str, str] = {}
             for index, stream in list(active.items()):

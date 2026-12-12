@@ -1,3 +1,4 @@
+import asyncio
 import io
 import tomllib
 from contextlib import chdir, redirect_stdout
@@ -7,10 +8,10 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import AsyncMock, patch
 
-from telethon import TelegramClient
+from telethon import TelegramClient, types
 
-from tg_mcp.config import load_setup_settings
-from tg_mcp.setup_cli import main
+from tg_mcp.config import ConfigurationError, _load_chats, load_setup_settings
+from tg_mcp.setup_cli import _list_chats, main
 
 
 class SetupCliTests(TestCase):
@@ -53,3 +54,46 @@ class SetupCliTests(TestCase):
             config.write_text(telegram + "\n" + export, encoding="utf-8")
             _, configured_chats = load_setup_settings(config, include_chats=True)
             self.assertEqual(configured_chats, expected["chats"])
+            client.get_me.assert_not_awaited()
+
+    def test_chat_references_accept_private_ids_and_explicit_names(self) -> None:
+        chats = {"group": -123, "person": 456, "saved": "me", "materials": "@Contact"}
+        self.assertEqual(_load_chats(chats), chats)
+        for value in (0, True, 1.5, 2**63, -(2**63), "", "Contact", "@wrong-name", "ME", []):
+            with self.subTest(value=value), self.assertRaises(ConfigurationError):
+                _load_chats({"invalid": value})
+        with self.assertRaises(ConfigurationError):
+            _load_chats({"one": "@Contact", "two": "@contact"})
+
+    def test_private_export_lists_saved_messages_and_preserves_named_references(self) -> None:
+        client = AsyncMock(spec=TelegramClient)
+        client.is_user_authorized.return_value = True
+        client.get_me.return_value = types.InputPeerUser(505, 1)
+
+        async def dialogs():
+            for chat_id, title, username in (
+                (-101, "Community", "Community"),
+                (404, "Second account", "Contact"),
+                (606, "Personal archive", None),
+            ):
+                yield SimpleNamespace(
+                    id=chat_id, name=title, entity=SimpleNamespace(username=username),
+                    is_group=chat_id < 0, is_channel=False,
+                )
+
+        client.iter_dialogs.side_effect = dialogs
+        for configured, resolved, expected in (
+            ({}, {}, {"community": -101, "contact": 404, "user_606": 606, "saved_messages": "me"}),
+            (
+                {"notes": "me", "materials": "@Contact"}, {"notes": 505, "materials": 404},
+                {"notes": "me", "materials": "@Contact", "community": -101, "user_606": 606},
+            ),
+        ):
+            with (
+                self.subTest(configured=configured),
+                patch("tg_mcp.setup_cli.resolve_chats", new_callable=AsyncMock, return_value=resolved),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                asyncio.run(_list_chats(client, configured, include_private=True))
+            self.assertEqual(tomllib.loads(output.getvalue())["chats"], expected)
+            self.assertIn("# 'Saved Messages'", output.getvalue())

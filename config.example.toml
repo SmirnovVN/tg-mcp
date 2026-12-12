@@ -6,7 +6,11 @@ session = "telegram.session"
 
 [chats]
 # After logging in, run tg-mcp-setup chats to find your IDs.
+# Use informative aliases based on the source's main topics, region or author.
+# For example: germany_study_work_visas or ai_tools_founder_notes.
 # community = -1001234567890
+# materials = "@example"
+# saved_messages = "me"
 
 [http]
 port = 8765

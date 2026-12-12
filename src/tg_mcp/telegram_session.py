@@ -9,8 +9,32 @@ from time import monotonic
 
 from telethon import TelegramClient, errors, types
 
-from .config import ConfigurationError, TelegramSettings
+from .config import ChatReference, ConfigurationError, TelegramSettings
 from .diagnostics import log_rpc
+
+
+async def resolve_chats(client: TelegramClient, configured: dict[str, ChatReference]) -> dict[str, int]:
+    """Resolve explicitly configured private references once at server startup."""
+    chats: dict[str, int] = {}
+    try:
+        async with asyncio.timeout(15):
+            for alias, reference in configured.items():
+                if isinstance(reference, int):
+                    chats[alias] = reference
+                    continue
+                user = await client.get_me() if reference == "me" else await client.get_entity(reference)
+                if not isinstance(user, types.User) or user.deleted:
+                    raise ConfigurationError(f"Chat '{alias}' must resolve to an available Telegram user.")
+                chats[alias] = user.id
+    except ConfigurationError:
+        raise
+    except errors.FloodWaitError as exc:
+        raise ConfigurationError(f"Telegram asks you to wait {exc.seconds} seconds before resolving chats.") from None
+    except (errors.RPCError, OSError, sqlite3.Error, ValueError, TimeoutError):
+        raise ConfigurationError("Cannot resolve configured private chats. Check usernames and connection.") from None
+    if len(set(chats.values())) != len(chats):
+        raise ConfigurationError("Configure each Telegram chat only once, including Saved Messages.")
+    return chats
 
 
 class SessionClient(TelegramClient):
